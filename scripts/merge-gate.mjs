@@ -7,6 +7,9 @@
 //  2. Gate (every event), from LIVE API state: fail while `needs-saif` is on the PR; agent PRs
 //     (`claude/*` head branch, or auto-merge enabled) need a `forge/verify` success status on
 //     the current head SHA.
+//  3. Fast track (every event, when the PR has the `fast` label): fastTrackEligibility on the
+//     live diff; a `fast` PR that does not qualify fails (outcome fast-ineligible). smoke.yml
+//     asks `fast-check` the same question to decide whether to run Chromium only.
 //
 // Plain Node ESM, no dependencies: the workflow runs it without installing the app. The pure
 // functions are exported for src/test/merge-gate.test.ts. Every failure names the root-cause
@@ -308,6 +311,119 @@ export function detectIrreversible({ files, paths = [], isEnvKnown, headSource =
 }
 
 // ---------------------------------------------------------------------------------------------
+// Fast track
+// ---------------------------------------------------------------------------------------------
+//
+// A PR labelled `fast` takes a shorter path: smoke runs Chromium only and Forge runs a targeted
+// verify. It qualifies only if this function says so; nobody decides it by hand. The gate and the
+// smoke mode both run the BASE branch's copy of this file, so a PR cannot widen its own fast track.
+
+export const FAST_LABEL = "fast"
+export const FAST_MAX_FILES = 8
+/** Added + removed text lines over the whole diff. */
+export const FAST_MAX_LINES = 150
+
+/** Paths a fast-track PR may touch (new and old names). Anything else takes the normal path. */
+export const FAST_PATHS = [
+  /^src\/components\/.+/,
+  /^public\/.+/,
+  /^src\/app\/(?:.+\/)?page\.tsx$/,
+  /^src\/app\/(?:.+\/)?[^/]+\.css$/,
+  /^\.claude\/skills\/verify-workout\/features\/[^/]+\.md$/,
+]
+
+/** Carve-outs from FAST_PATHS: the service worker, the PWA manifest, API routes, dev pages. */
+export const FAST_EXCLUDED_PATHS = [
+  /^public\/sw[^/]*\.js$/,
+  /^public\/[^/]*\.webmanifest$/,
+  /^public\/manifest[^/]*$/,
+  /^src\/app\/api\//,
+  /^src\/app\/dev\//,
+]
+
+/** Tokens no ADDED line of a fast-track PR may contain (server code, secrets, network, eval). */
+export const FAST_RISKY_TOKENS = [
+  "process.env",
+  '"use server"',
+  "'use server'",
+  "dangerouslySetInnerHTML",
+  "fetch(",
+  "next/headers",
+  "@vercel/",
+  "eval(",
+  "new Function(",
+]
+// A token ending in "(" also matches with whitespace before the paren (`fetch (url)`).
+const FAST_RISKY_RES = FAST_RISKY_TOKENS.map((t) => ({
+  token: t,
+  re: new RegExp(t.endsWith("(") ? `${escapeRegExp(t.slice(0, -1))}\\s*\\(` : escapeRegExp(t)),
+}))
+
+/** @param {string} p */
+export function isFastPath(p) {
+  return FAST_PATHS.some((re) => re.test(p)) && !FAST_EXCLUDED_PATHS.some((re) => re.test(p))
+}
+
+const NORMAL_PATH = "use the normal path (remove the `fast` label)"
+
+/**
+ * Whether a PR qualifies for the fast track. Pure: the caller supplies the parsed diff and the
+ * irreversible-change reasons (detectIrreversible) for the same diff.
+ *
+ * @param {object} input
+ * @param {FileDiff[]} input.files Parsed diff (parseDiff).
+ * @param {string[]} [input.paths] Changed paths from another source (the files API); merged with the diff's.
+ * @param {string[]} [input.irreversible] detectIrreversible's reasons for this diff.
+ * @returns {{ eligible: boolean, reasons: string[], stats: { files: number, lines: number } }}
+ */
+export function fastTrackEligibility({ files, paths = [], irreversible = [] }) {
+  const reasons = []
+  const all = [...new Set([...changedPaths(files), ...paths])].sort()
+  const lines = files.reduce((n, f) => n + f.added.length + f.removed.length, 0)
+  const stats = { files: all.length, lines }
+
+  if (irreversible.length) {
+    reasons.push(
+      `The irreversible-change scan flagged ${irreversible.length} change(s), so this PR can never be fast-tracked: ${NORMAL_PATH}; Saif reviews it (\`${LABEL}\`).`,
+      ...irreversible.map((r) => `Irreversible: ${r}`),
+    )
+  }
+  if (all.length > FAST_MAX_FILES)
+    reasons.push(
+      `${all.length} changed paths, over the fast-track limit of ${FAST_MAX_FILES} (rename old names and binary files count): split the PR or ${NORMAL_PATH}.`,
+    )
+  if (lines > FAST_MAX_LINES)
+    reasons.push(
+      `${lines} changed lines (added + removed), over the fast-track limit of ${FAST_MAX_LINES}: split the PR or ${NORMAL_PATH}.`,
+    )
+  for (const p of all) {
+    if (!isFastPath(p))
+      reasons.push(
+        `\`${p}\` is outside the fast-track allowlist (src/components/**, public/** except the service worker and manifest, src/app/**/page.tsx and src/app/**/*.css outside api/ and dev/, verify-workout features/*.md): ${NORMAL_PATH}, or move this file's change to its own PR.`,
+      )
+  }
+  for (const f of files) {
+    const p = /** @type {string} */ (f.newPath ?? f.oldPath)
+    const hit = new Set()
+    for (const line of f.added) {
+      for (const { token, re } of FAST_RISKY_RES) {
+        if (!hit.has(token) && re.test(line)) {
+          hit.add(token)
+          reasons.push(
+            `\`${p}\`: adds \`${token}\` (server code, env, network or eval is never fast-tracked): ${NORMAL_PATH}. (\`${excerpt(line)}\`)`,
+          )
+        }
+      }
+    }
+  }
+  return { eligible: reasons.length === 0, reasons, stats }
+}
+
+/** The fix shown when a `fast` PR does not qualify. */
+export const FAST_INELIGIBLE_FIX =
+  "Fix: Remove the `fast` label: the PR then takes the normal path (full smoke matrix + full verify). Or shrink the change to fit the fast-track rules (docs/agent-rules.md)."
+
+// ---------------------------------------------------------------------------------------------
 // Gate decision
 // ---------------------------------------------------------------------------------------------
 
@@ -320,20 +436,47 @@ export function detectIrreversible({ files, paths = [], isEnvKnown, headSource =
  * @property {string | null} verifyState State of the `forge/verify` commit status on headSha (null if missing).
  * @property {number | string} pr PR number, for the Forge command.
  * @property {string[]} [flaggedNow] Irreversible reasons found in this run (fails even if labelling failed).
+ * @property {{ requested: boolean, eligible: boolean, reasons: string[] }} [fast] The `fast` label is on
+ *   (requested) and fastTrackEligibility's verdict on the live diff.
  */
 
 /**
+ * Order: `needs-saif`, then `fast` + ineligible, then the agent / forge-verify rule. An eligible
+ * fast PR is judged by the agent rule exactly like any other PR.
  * @param {GateInput} input
- * @returns {{ pass: boolean, decision: string, reasons: string[] }}
+ * @returns {{ pass: boolean, decision: string, outcome: string, reasons: string[] }}
  */
-export function decideGate({ labels, headRef, headSha, autoMergeEnabled, verifyState, pr, flaggedNow = [] }) {
+export function decideGate({
+  labels,
+  headRef,
+  headSha,
+  autoMergeEnabled,
+  verifyState,
+  pr,
+  flaggedNow = [],
+  fast = { requested: false, eligible: true, reasons: [] },
+}) {
   if (labels.includes(LABEL) || flaggedNow.length) {
     return {
       pass: false,
       decision: `fail: \`${LABEL}\``,
+      outcome: "needs-saif",
       reasons: [
         `${IRREVERSIBLE_NOTICE} Fix: Saif reviews the change and removes the \`${LABEL}\` label, which re-runs this check; agents never remove it. If the label is wrong, fix the detection in scripts/merge-gate.mjs (with a test) rather than removing it.`,
         ...flaggedNow,
+      ],
+    }
+  }
+
+  if (fast.requested && !fast.eligible) {
+    return {
+      pass: false,
+      decision: "fail: fast-ineligible",
+      outcome: "fast-ineligible",
+      reasons: [
+        `The PR has the \`${FAST_LABEL}\` label but does not qualify for the fast track (\`merge-gate.mjs fast-check\` on the live diff):`,
+        ...fast.reasons,
+        FAST_INELIGIBLE_FIX,
       ],
     }
   }
@@ -345,6 +488,7 @@ export function decideGate({ labels, headRef, headSha, autoMergeEnabled, verifyS
     return {
       pass: true,
       decision: "pass",
+      outcome: "pass",
       reasons: [
         `Not an agent PR (head branch \`${headRef}\` is not \`claude/*\` and auto-merge is off), so no \`${VERIFY_CONTEXT}\` evidence is required. No \`${LABEL}\` label.`,
       ],
@@ -355,6 +499,7 @@ export function decideGate({ labels, headRef, headSha, autoMergeEnabled, verifyS
     return {
       pass: true,
       decision: "pass",
+      outcome: "pass",
       reasons: [`\`${VERIFY_CONTEXT}\` is \`success\` on head ${headSha} (required because ${why.join(" and ")}).`],
     }
   }
@@ -363,6 +508,7 @@ export function decideGate({ labels, headRef, headSha, autoMergeEnabled, verifyS
   return {
     pass: false,
     decision: `fail: \`${VERIFY_CONTEXT}\` ${state}`,
+    outcome: "verify-missing",
     reasons: [
       `Commit status \`${VERIFY_CONTEXT}\` is ${state === "missing" ? "missing" : `\`${state}\``} on the current head ${headSha}; it must be \`success\` because ${why.join(" and ")}.`,
       `Fix: on Forge's host run \`${FORGE_COMMAND.replace("<pr>", String(pr))}\`. After \`ci\` and \`smoke\` pass it runs the verify-workout skill against this PR's Vercel preview, posts \`${VERIFY_CONTEXT}\` = success on the head SHA and enables auto-merge, which re-runs this check. Every new push needs a new verify run; never post the status by hand without a passing verify run.`,
@@ -394,7 +540,7 @@ export function renderComment(reasons, headSha) {
 
 /**
  * @param {{ pass: boolean, decision: string, reasons: string[] }} result
- * @param {{ pr: number | string, headSha: string, action: string, detection: string }} ctx
+ * @param {{ pr: number | string, headSha: string, action: string, detection: string, fast?: FastSummary }} ctx
  */
 export function renderSummary(result, ctx) {
   return [
@@ -403,6 +549,26 @@ export function renderSummary(result, ctx) {
     `PR #${ctx.pr}, head ${ctx.headSha}, event \`${ctx.action}\`. Detection: ${ctx.detection}.`,
     "",
     ...result.reasons.map((r) => `- ${r}`),
+    "",
+    ...(ctx.fast ? [renderFastSection(ctx.fast)] : []),
+  ].join("\n")
+}
+
+/**
+ * @typedef {{ requested: boolean, eligible?: boolean, reasons?: string[], stats?: { files: number, lines: number } }} FastSummary
+ */
+
+/** The "Fast track" section of the job summary. @param {FastSummary} fast */
+export function renderFastSection(fast) {
+  if (!fast.requested)
+    return ["### Fast track", "", `Not requested (no \`${FAST_LABEL}\` label): normal path.`, ""].join("\n")
+  const s = fast.stats ?? { files: 0, lines: 0 }
+  return [
+    "### Fast track",
+    "",
+    `Requested (\`${FAST_LABEL}\` label). Eligible: ${fast.eligible ? "yes" : "no"}. ${s.files}/${FAST_MAX_FILES} paths, ${s.lines}/${FAST_MAX_LINES} changed lines.`,
+    "",
+    ...(fast.reasons ?? []).map((r) => `- ${r}`),
     "",
   ].join("\n")
 }
@@ -414,6 +580,8 @@ export function renderSummary(result, ctx) {
 export const HELP = `Usage:
   node scripts/merge-gate.mjs run    --repo <owner/name> --pr <number> --action <event action>
   node scripts/merge-gate.mjs detect --diff <file> [--base-dir <dir>]
+  node scripts/merge-gate.mjs fast-check --diff <file|-> [--base-dir <dir> | --base-ref <ref>] [--json]
+  node scripts/merge-gate.mjs fast-check --repo <owner/name> --pr <number> [--base-dir <dir>] [--json]
   node scripts/merge-gate.mjs --help
 
 run      What .github/workflows/merge-gate.yml calls. Needs GH_TOKEN (or GITHUB_TOKEN) for gh.
@@ -422,6 +590,8 @@ run      What .github/workflows/merge-gate.yml calls. Needs GH_TOKEN (or GITHUB_
          ${MARKER}). Then, on every action, it reads the PR's live labels, head branch,
          head SHA, auto-merge state and the \`${VERIFY_CONTEXT}\` commit status, and exits 1 if:
            - the PR has the \`${LABEL}\` label (or this run flagged it), or
+           - the PR has the \`${FAST_LABEL}\` label and the live diff is not fast-track eligible
+             (see fast-check; judged on every action), or
            - the head branch is claude/* or auto-merge is enabled, and \`${VERIFY_CONTEXT}\`
              is not success on the current head SHA.
          Writes the decision to $GITHUB_STEP_SUMMARY when set.
@@ -434,20 +604,41 @@ detect   Local dry run of the detection on a saved diff (e.g. \`gh pr diff 123 >
          Point --base-dir at a checkout of the base branch (e.g. a \`git worktree\` of main),
          or new env vars count as known.
 
+fast-check
+         Does the change qualify for the fast track (\`${FAST_LABEL}\` label)? Eligible only if ALL hold:
+           - the irreversible-change scan (as in \`detect\`) finds nothing;
+           - at most ${FAST_MAX_FILES} changed paths (rename old names and binary files count) and at
+             most ${FAST_MAX_LINES} changed lines (added + removed);
+           - every path is under src/components/**, public/** (not public/sw*.js,
+             public/*.webmanifest, public/manifest*), src/app/**/page.tsx or src/app/**/*.css
+             (not under src/app/api/ or src/app/dev/), or .claude/skills/verify-workout/features/*.md;
+           - no added line contains ${FAST_RISKY_TOKENS.map((t) => `\`${t}\``).join(", ")}.
+         --diff reads a saved diff (\`-\` = stdin) and head files from the current directory, e.g.
+           git diff origin/main...HEAD | node scripts/merge-gate.mjs fast-check --diff - --base-ref origin/main
+         --repo/--pr reads the live PR diff and files list through gh, like \`run\`.
+         Prints the stats and every failed rule (--json: the result object). Exit 0 eligible,
+         1 not eligible, 2 usage or I/O error. \`run\` fails a \`${FAST_LABEL}\` PR that is not eligible
+         (outcome fast-ineligible); smoke.yml runs Chromium only for an eligible one.
+
 Options:
   --repo       owner/name (default: $GITHUB_REPOSITORY)
   --pr         pull request number
   --action     pull_request event action (default: synchronize)
   --base-dir   checkout of the base branch, for the env var check (default: .)
-  --diff       diff file for \`detect\`
+  --base-ref   git ref of the base branch, for \`fast-check --diff\` (instead of --base-dir)
+  --diff       diff file for \`detect\` / \`fast-check\` (\`-\` = stdin for fast-check)
+  --json       \`fast-check\`: print the result object as JSON
   -h, --help   this text
 `
+
+const BOOLEAN_FLAGS = ["--json"]
 
 function parseArgs(argv) {
   const args = { _: [] }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === "-h" || a === "--help") args.help = true
+    else if (BOOLEAN_FLAGS.includes(a)) args[a.slice(2)] = true
     else if (a.startsWith("--")) args[a.slice(2)] = argv[++i]
     else args._.push(a)
   }
@@ -479,14 +670,25 @@ function envKnownIn(dir) {
   }
 }
 
-function detectionFor(repo, pr, headSha, baseDir) {
+/**
+ * The live PR diff, its changed paths and the irreversible-change reasons for it.
+ * A diff that cannot be fetched yields one irreversible reason (fail closed) and `diffError`.
+ * @returns {{ files: FileDiff[], paths: string[], irreversible: string[], diffError: string | null }}
+ */
+function liveScan(repo, pr, headSha, baseDir) {
   let diff
   try {
     diff = gh("pr", "diff", String(pr), "--repo", repo)
   } catch (e) {
-    return [
-      `Could not fetch the PR diff to scan it (${String(e.stderr || e.message).trim().split("\n")[0]}). Unscanned changes are treated as irreversible; split the PR if GitHub refuses the diff as too large.`,
-    ]
+    const err = String(e.stderr || e.message).trim().split("\n")[0]
+    return {
+      files: [],
+      paths: [],
+      diffError: err,
+      irreversible: [
+        `Could not fetch the PR diff to scan it (${err}). Unscanned changes are treated as irreversible; split the PR if GitHub refuses the diff as too large.`,
+      ],
+    }
   }
   let paths = []
   try {
@@ -513,7 +715,13 @@ function detectionFor(repo, pr, headSha, baseDir) {
       return null
     }
   }
-  return detectIrreversible({ files: parseDiff(diff), paths, isEnvKnown: envKnownIn(baseDir), headSource })
+  const files = parseDiff(diff)
+  return {
+    files,
+    paths,
+    diffError: null,
+    irreversible: detectIrreversible({ files, paths, isEnvKnown: envKnownIn(baseDir), headSource }),
+  }
 }
 
 function flagPr(repo, pr, reasons, headSha, labels) {
@@ -579,11 +787,16 @@ function run(args) {
   }
   if (!process.env.GH_TOKEN && process.env.GITHUB_TOKEN) process.env.GH_TOKEN = process.env.GITHUB_TOKEN
 
+  const baseDir = args["base-dir"] ?? "."
   let live = livePr(repo, pr)
+  /** @type {ReturnType<typeof liveScan> | null} */
+  let scan = null
+  const scanOnce = () => (scan ??= liveScan(repo, pr, live.headSha, baseDir))
+
   let flaggedNow = []
   let detection = `skipped (\`${action}\` does not change code)`
   if (DETECT_ACTIONS.includes(action)) {
-    flaggedNow = detectionFor(repo, pr, live.headSha, args["base-dir"] ?? ".")
+    flaggedNow = scanOnce().irreversible
     detection = flaggedNow.length ? `${flaggedNow.length} irreversible change(s) found` : "nothing irreversible found"
     if (flaggedNow.length) {
       try {
@@ -596,8 +809,17 @@ function run(args) {
     }
   }
 
-  const result = decideGate({ ...live, verifyState: verifyStateOf(repo, live.headSha), pr, flaggedNow })
-  const summary = renderSummary(result, { pr, headSha: live.headSha, action, detection })
+  // Fast track: judged on the live diff on every event, since the label usually arrives after
+  // `opened`. Its scan only feeds the eligibility verdict; labelling stays on code events above.
+  /** @type {FastSummary & { eligible: boolean, reasons: string[] }} */
+  let fast = { requested: false, eligible: true, reasons: [] }
+  if (live.labels.includes(FAST_LABEL)) {
+    const s = scanOnce()
+    fast = { requested: true, ...fastTrackEligibility({ files: s.files, paths: s.paths, irreversible: s.irreversible }) }
+  }
+
+  const result = decideGate({ ...live, verifyState: verifyStateOf(repo, live.headSha), pr, flaggedNow, fast })
+  const summary = renderSummary(result, { pr, headSha: live.headSha, action, detection, fast })
   console.log(summary)
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary)
   if (!result.pass) for (const r of result.reasons) console.log(`::error title=merge-gate::${r.replace(/\n/g, " ")}`)
@@ -627,6 +849,108 @@ function detect(args) {
   return reasons.length ? 1 : 0
 }
 
+/** True if `name` appears as a whole word in any file of tree-ish `ref` (cwd's repository). */
+function envKnownAtRef(ref) {
+  const cache = new Map()
+  return (name) => {
+    if (!cache.has(name)) {
+      let known
+      try {
+        sh("git", ["grep", "-q", "-w", "-F", "-e", name, ref])
+        known = true
+      } catch (e) {
+        if (e.status !== 1) throw new Error(`git grep in ${ref} failed: ${String(e.stderr || e.message).trim()}`)
+        known = false
+      }
+      cache.set(name, known)
+    }
+    return cache.get(name)
+  }
+}
+
+/** Print a fast-check verdict; 0 eligible, 1 not. */
+function reportFast(result, json) {
+  if (json) console.log(JSON.stringify(result, null, 2))
+  else
+    console.log(
+      [
+        `Fast track: ${result.eligible ? "ELIGIBLE" : "NOT eligible"} (${result.stats.files}/${FAST_MAX_FILES} paths, ${result.stats.lines}/${FAST_MAX_LINES} changed lines).`,
+        ...result.reasons.map((r) => `- ${r}`),
+        ...(result.eligible ? [] : ["", FAST_INELIGIBLE_FIX]),
+      ].join("\n"),
+    )
+  return result.eligible ? 0 : 1
+}
+
+function fastCheck(args) {
+  const json = args.json === true
+  if (args.diff !== undefined && args.pr === undefined) {
+    if (typeof args.diff !== "string") {
+      console.error(`fast-check --diff needs a file or \`-\` (stdin).\n\n${HELP}`)
+      return 2
+    }
+    if (args["base-dir"] && args["base-ref"]) {
+      console.error(`fast-check takes --base-dir or --base-ref, not both.\n\n${HELP}`)
+      return 2
+    }
+    let text
+    try {
+      text = readFileSync(args.diff === "-" ? 0 : args.diff, "utf8")
+    } catch (e) {
+      console.error(`Could not read the diff ${args.diff}: ${e.message}. Fix: pass a saved diff file, or \`-\` and pipe \`git diff origin/main...HEAD\` in.`)
+      return 2
+    }
+    const files = parseDiff(text)
+    const isEnvKnown = args["base-ref"] ? envKnownAtRef(args["base-ref"]) : envKnownIn(args["base-dir"] ?? ".")
+    let irreversible
+    try {
+      irreversible = detectIrreversible({
+        files,
+        isEnvKnown,
+        headSource: (p) => {
+          try {
+            return readFileSync(p, "utf8")
+          } catch {
+            return null
+          }
+        },
+      })
+    } catch (e) {
+      console.error(`${e.message}. Fix: point --base-ref at a ref that exists here (\`git fetch origin main\`) or --base-dir at a checkout of the base branch.`)
+      return 2
+    }
+    return reportFast(fastTrackEligibility({ files, irreversible }), json)
+  }
+
+  if (args.pr !== undefined && args.diff === undefined) {
+    const repo = args.repo ?? process.env.GITHUB_REPOSITORY
+    const pr = Number(args.pr)
+    if (!repo || !Number.isInteger(pr) || pr <= 0) {
+      console.error(`fast-check --pr needs --repo owner/name and a PR number.\n\n${HELP}`)
+      return 2
+    }
+    if (!process.env.GH_TOKEN && process.env.GITHUB_TOKEN) process.env.GH_TOKEN = process.env.GITHUB_TOKEN
+    let scan
+    try {
+      const { headSha } = livePr(repo, pr)
+      scan = liveScan(repo, pr, headSha, args["base-dir"] ?? ".")
+    } catch (e) {
+      console.error(
+        `Could not read PR #${pr} through the GitHub API: ${String(e.stderr || e.message).trim()}. Fix: set GH_TOKEN with pull-requests: read and contents: read, and check that \`gh\` is installed.`,
+      )
+      return 2
+    }
+    if (scan.diffError) {
+      console.error(`Could not fetch the diff of PR #${pr}: ${scan.diffError}. Fix: re-run; a diff GitHub refuses as too large is never fast-tracked.`)
+      return 2
+    }
+    return reportFast(fastTrackEligibility({ files: scan.files, paths: scan.paths, irreversible: scan.irreversible }), json)
+  }
+
+  console.error(`fast-check needs exactly one of --diff <file|-> or --repo owner/name --pr <number>.\n\n${HELP}`)
+  return 2
+}
+
 export function main(argv) {
   const args = parseArgs(argv)
   if (args.help || !args._.length) {
@@ -646,6 +970,7 @@ export function main(argv) {
     }
   }
   if (args._[0] === "detect") return detect(args)
+  if (args._[0] === "fast-check") return fastCheck(args)
   console.error(`Unknown command \`${args._[0]}\`.\n\n${HELP}`)
   return 2
 }

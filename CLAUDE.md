@@ -18,4 +18,10 @@ Workout is a training log built around one main lift (bench press by default), w
 - PRs from `claude/*` branches, or with auto-merge on, also need a `forge/verify` success status on the head SHA. Forge posts it after verify-workout passes on the PR's Vercel preview (`forge_merge_if_green.sh workout <pr>`), then enables auto-merge. Never post it by hand.
 - Dry-run the detection locally: `gh pr diff <pr> > pr.diff && node scripts/merge-gate.mjs detect --diff pr.diff --base-dir <checkout of main>`.
 
+### Fast track
+For small UI/copy/asset changes, labelled `fast`. Whether a PR qualifies is decided by `merge-gate.mjs fast-check`, never by hand: `git diff origin/main...HEAD | node scripts/merge-gate.mjs fast-check --diff - --base-ref origin/main`.
+- Qualifies only if: nothing irreversible (the scan above), at most 8 changed paths and 150 changed lines, every path under `src/components/**`, `public/**` (not the service worker or manifest), `src/app/**/page.tsx` or `src/app/**/*.css` (not under `api/` or `dev/`), or verify-workout `features/*.md`, and no added `process.env`, `"use server"`, `dangerouslySetInnerHTML`, `fetch(`, `next/headers`, `@vercel/`, `eval(`, `new Function(`. `merge-gate` fails a `fast` PR that does not qualify (fix: remove the label or shrink the change).
+- What changes: `smoke` runs Chromium only, and Forge runs a targeted verify instead of the full one. `ci`, `merge-gate`, `forge/verify` and the `needs-saif` rule are unchanged.
+- After merge, `post-merge-smoke` runs the full matrix (Chromium + WebKit) on the merged head's Vercel preview and checks production `/welcome`. If that fails it pushes a `revert/fast-pr<N>` branch and opens a `fast-revert` issue; Forge opens and merges the revert PR.
+
 @AGENTS.md
