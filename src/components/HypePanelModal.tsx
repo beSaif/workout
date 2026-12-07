@@ -4,17 +4,10 @@ import { useState } from "react"
 import { UserProfile } from "@/lib/types"
 import { daysSinceDate } from "@/lib/layoff"
 import EscapeKey from "@/components/EscapeKey"
+import PixelAvatar from "@/components/PixelAvatar"
 
 /** What a tapped gymbro receives, under your name. */
 export const GYM_NUDGE_TEXT = "notified you to come to the gym 🏋️"
-
-function initials(name: string) {
-  return name
-    .split(" ")
-    .slice(0, 2)
-    .map((w) => w[0]?.toUpperCase() ?? "")
-    .join("")
-}
 
 interface Props {
   friends: UserProfile[]
@@ -117,7 +110,7 @@ export default function HypePanelModal({ friends, friendLastActive, pr, liftLabe
 
       {/* Scrollable content */}
       <div className="flex-1 overflow-y-auto px-5 pb-8">
-        <div className="flex flex-col gap-2">
+        <div className="flex flex-col gap-3">
           {friends.length === 0 ? (
             onShareWorkout && (
               <button
@@ -138,20 +131,26 @@ export default function HypePanelModal({ friends, friendLastActive, pr, liftLabe
                   className="flex items-center gap-3 w-full px-4 py-3.5 rounded-2xl bg-zinc-900 hover:bg-zinc-800 active:scale-[0.98] active:bg-zinc-800 transition-all text-left animate-fade-up disabled:active:scale-100"
                   style={{ animationDelay: `${i * 55}ms` }}
                 >
-                  <div className="w-10 h-10 rounded-full bg-zinc-700 flex items-center justify-center text-[13px] font-bold text-zinc-200 shrink-0 select-none">
-                    {initials(f.name)}
-                  </div>
+                  {/* Same face as on Home's gymbros rail */}
+                  <span className="w-11 h-11 rounded-full bg-[#eef1f5] flex items-center justify-center shrink-0">
+                    <PixelAvatar seed={f.email} colour="#1e3a5f" className="w-[26px] h-[26px]" />
+                  </span>
                   <div className="flex-1 min-w-0">
                     <p className="text-white font-semibold text-[15px] leading-tight">{f.name}</p>
                     <p className={`text-xs mt-0.5 ${done ? "text-emerald-400" : "text-zinc-500"}`}>
-                      {done ? `notified ${f.name.split(" ")[0]} to come to the gym` : gapLabel(days)}
+                      {done ? "notified to come to the gym" : gapLabel(days)}
                     </p>
                   </div>
                   {done ? (
-                    <span className="text-emerald-400 text-sm font-semibold shrink-0">✓</span>
+                    <span className="flex items-center gap-1.5 shrink-0 px-4 py-2 rounded-full ring-1 ring-emerald-500/50 text-emerald-400 text-[13px] font-semibold">
+                      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <polyline points="3.5,8.5 6.5,11.5 12.5,5" />
+                      </svg>
+                      Sent
+                    </span>
                   ) : (
-                    <span className="text-zinc-400 text-xs font-medium shrink-0">
-                      {sending === f.email ? "…" : "notify"}
+                    <span className="shrink-0 px-4 py-2 rounded-full ring-1 ring-zinc-600 text-white text-[13px] font-semibold">
+                      {sending === f.email ? "…" : "Notify"}
                     </span>
                   )}
                 </button>

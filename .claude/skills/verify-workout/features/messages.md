@@ -9,7 +9,7 @@ Gymbros send each other short messages (one-tap roasts or a custom line): receiv
 - `msg-reply` replies from that sheet with a custom line.
 - `msg-inbox` lists all unread messages on `/gymbros`; `Dismiss messages` clears them.
 - `msg-profile` sends a preset roast from a friend's profile (`Message`).
-- `msg-hype` after confirming a session lists gymbros longest-away first (`N days since last session`); a tap notifies that gymbro and the row turns into `notified <first name> to come to the gym`.
+- `msg-hype` after confirming a session lists gymbros longest-away first (`N days since last session`); each row has the gymbro's pixel avatar and an outlined `Notify` button; a tap notifies them, the button becomes `✓ Sent` and the row reads `notified to come to the gym`.
 
 ## How to get to it (user POV)
 
@@ -29,7 +29,7 @@ Preconditions:
 - **Reply.** Click `Reply 💬`, fill placeholder `or type your own...` with `verify-workout: on my way`, click `send`. `sent` shows; fake recorded `POST /api/messages/send {"toEmail":"omar@example.invalid","text":"verify-workout: on my way"}`. The sheet closes and Omar's face is a plain link again (no badge).
 - **Inbox.** Seed `/api/messages` with one message from Lea and open `/gymbros`. `🔥 1 message` and the text show. Click `Dismiss messages`. The panel disappears, the fake recorded a body-less `DELETE /api/messages`, and after a reload the panel stays gone.
 - **From a profile.** On `/friends/omar%40example.invalid` click `Message`, then the preset `go move something heavy`. `sent` shows; fake recorded the matching `POST /api/messages/send`.
-- **Hype panel.** Seed `/api/friends` with Omar (last session 1 day ago) and Lea (12 days ago). On `/`, click `Log Session`, complete every set and `Confirm Session`. A full-screen panel `who needs the gym?` lists Lea (`12 days since last session`) above Omar (`1 day since last session`), with no preset or custom-message input. Click Lea's row: fake recorded `POST /api/messages/send {"toEmail":"lea@example.invalid","text":"notified you to come to the gym 🏋️"}`, the row reads `notified Lea to come to the gym` and `skip` becomes `done`; three sends in total.
+- **Hype panel.** Seed `/api/friends` with Omar (last session 1 day ago) and Lea (12 days ago). On `/`, click `Log Session`, complete every set and `Confirm Session`. A full-screen panel `who needs the gym?` lists Lea (`12 days since last session`) above Omar (`1 day since last session`), with no preset or custom-message input. Click Lea's row: fake recorded `POST /api/messages/send {"toEmail":"lea@example.invalid","text":"notified you to come to the gym 🏋️"}`, the row reads `notified to come to the gym` with a `Sent` button and `skip` becomes `done`; three sends in total.
 - **Run.** `node .claude/skills/verify-workout/verify.mjs run --feature messages`
 - **Proof.** `messages/01-action-home-unread-badge.png`, `02-result-reply-sent.png`, `03-action-gymbros-inbox.png`, `04-result-gymbros-inbox-dismissed.png`, `05-action-profile-composer.png`, `06-action-hype-panel.png`, `07-result-hype-sent.png`, `video.webm`, `api-calls.json`.
 
