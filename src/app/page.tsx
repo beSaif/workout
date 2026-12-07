@@ -1795,6 +1795,7 @@ export default function Page() {
       {showHypePanel && (
         <HypePanelModal
           friends={friendProfiles}
+          friendLastActive={friendLastActive}
           pr={lastPR}
           liftLabel={liftShort}
           onClose={() => setShowHypePanel(false)}

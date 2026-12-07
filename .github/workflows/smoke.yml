@@ -71,69 +71,6 @@ jobs:
             sleep 15
           done
 
-      # Fast track: decided by the BASE branch's copy of merge-gate.mjs against the base tree,
-      # so a PR cannot widen its own fast track. Read after the preview wait, so a `fast` label
-      # added just after `opened` is seen.
-      - name: Check out base branch (fast-track decision)
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.pull_request.base.ref }}
-          path: .smoke-base
-          fetch-depth: 1
-          persist-credentials: false
-
-      - name: Fast-track mode
-        id: mode
-        if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
-        run: |
-          set -uo pipefail
-          mode=full
-          args=""
-          details=""
-          if ! labels=$(gh api --paginate "repos/$REPO/issues/$PR/labels" --jq '.[].name'); then
-            why="could not read the PR's labels; running the full matrix"
-          elif ! grep -qx fast <<<"$labels"; then
-            why="no \`fast\` label"
-          elif [ ! -f .smoke-base/scripts/merge-gate.mjs ]; then
-            why="the base branch has no scripts/merge-gate.mjs, so it cannot judge fast-track eligibility"
-          else
-            # `&& ... ||` so a non-zero exit is captured, not fatal under the runner's bash -e.
-            details=$(node .smoke-base/scripts/merge-gate.mjs fast-check --repo "$REPO" --pr "$PR" --base-dir .smoke-base 2>&1) && code=0 || code=$?
-            case $code in
-              0) mode=fast; args=--project=chromium; why="\`fast\` label and \`fast-check\` says eligible" ;;
-              1) why="\`fast\` label, but \`fast-check\` says NOT eligible (merge-gate fails until the label is removed or the change shrinks)" ;;
-              *) why="\`fast-check\` exited $code (usage/I/O error, or the base copy has no fast-check yet)" ;;
-            esac
-          fi
-          echo "Smoke mode: $mode ($why)"
-          if [ -n "$details" ]; then
-            # The reasons quote lines from the PR's diff: never let them act as workflow commands.
-            stop="stop-$(openssl rand -hex 16)"
-            echo "::stop-commands::$stop"
-            printf '%s\n' "$details"
-            echo "::$stop::"
-          fi
-          echo "mode=$mode" >> "$GITHUB_OUTPUT"
-          echo "args=$args" >> "$GITHUB_OUTPUT"
-          {
-            echo "## Smoke mode: $mode"
-            echo
-            echo "$why."
-            if [ "$mode" = fast ]; then
-              echo
-              echo "Chromium only; the WebKit (iPhone) project runs after merge in \`post-merge-smoke\`."
-            fi
-            if [ -n "$details" ]; then
-              echo
-              printf '%s\n' "$details"
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
       # Mirror Vercel and ci.yml: pnpm 10 from pnpm-lock.yaml on Node 24.
       - uses: pnpm/action-setup@v4
         with:
@@ -146,24 +83,12 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      # Fast mode skips only the WebKit (iPhone) project; workflow_dispatch runs stay full.
       - name: Install Playwright browsers
-        env:
-          MODE: ${{ steps.mode.outputs.mode || 'full' }}
-        run: |
-          if [ "$MODE" = fast ]; then
-            pnpm exec playwright install --with-deps chromium
-          else
-            pnpm exec playwright install --with-deps chromium webkit
-          fi
+        run: pnpm exec playwright install --with-deps chromium webkit
 
       - name: Run smoke tests
-        run: |
-          # ARGS is unquoted on purpose: empty (full matrix) or --project=chromium.
-          # shellcheck disable=SC2086
-          pnpm test:e2e $ARGS
+        run: pnpm test:e2e
         env:
-          ARGS: ${{ steps.mode.outputs.args }}
           BASE_URL: ${{ steps.preview.outputs.url || inputs.base_url }}
           E2E_AUTH_SECRET: ${{ secrets.E2E_AUTH_SECRET }}
           VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
