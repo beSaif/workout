@@ -8,7 +8,7 @@ import { E2E_USER, onboardedProfile } from "./harness"
  * messages, my-card), shaped like src/app/api/** answers. Obviously fake addresses only.
  */
 
-const daysAgoIso = (d: number) => new Date(Date.now() - d * 86_400_000).toISOString()
+export const daysAgoIso = (d: number) => new Date(Date.now() - d * 86_400_000).toISOString()
 
 export const OMAR: UserProfile = {
   email: "omar@example.invalid",

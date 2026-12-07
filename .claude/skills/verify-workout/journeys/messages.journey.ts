@@ -1,6 +1,6 @@
 import { test, expect } from "./harness"
 import { completeOpenLogger, loggerDialog } from "./flows"
-import { LEA, OMAR, friendProfile, friendsList, message, presence } from "./social"
+import { LEA, OMAR, daysAgoIso, friendProfile, friendsList, message, presence } from "./social"
 
 test("receive, dismiss, reply to and send gymbro messages, including the post-session hype", { tag: "@messages" }, async ({ page, signIn, api, evidence, pageErrors }) => {
   await signIn()
@@ -58,18 +58,31 @@ test("receive, dismiss, reply to and send gymbro messages, including the post-se
   await expect(page.getByRole("dialog").getByText("sent", { exact: true })).toBeVisible()
   expect(sends().at(-1)).toEqual({ toEmail: OMAR.email, text: "go move something heavy" })
 
-  // Post-session hype: confirming a session with a gymbro opens the hype panel.
+  // Post-session: confirming a session opens the gymbro list, longest away first; a tap notifies them.
+  api.seed("/api/friends", [
+    { ...OMAR, lastSessionDate: daysAgoIso(1) },
+    { ...LEA, lastSessionDate: daysAgoIso(12) },
+  ])
   await page.goto("/")
   await page.getByRole("button", { name: "Log Session", exact: true }).click()
   await completeOpenLogger(page, loggerDialog(page), "verify-workout: messages")
-  const hype = page.getByRole("dialog").filter({ hasText: "your pr is older than this app" })
+  const hype = page.getByRole("dialog").filter({ hasText: "who needs" })
   await expect(hype).toBeVisible()
-  // The presets fade up one by one; let them land so the evidence shows the panel.
+  const rows = hype.getByRole("button", { name: /days? since last session/ })
+  await expect(rows).toHaveCount(2)
+  await expect(rows.nth(0)).toContainText(LEA.name)
+  await expect(rows.nth(0)).toContainText("12 days since last session")
+  await expect(rows.nth(1)).toContainText(OMAR.name)
+  await expect(rows.nth(1)).toContainText("1 day since last session")
+  // No composer: no presets, no custom line, no blast.
+  await expect(hype.getByPlaceholder("or type your own...")).toHaveCount(0)
+  // The rows fade up one by one; let them land so the evidence shows the panel.
   await page.waitForTimeout(600)
   await evidence.shot(page, "action", "hype-panel")
-  await hype.getByRole("button", { name: "your pr is older than this app" }).click()
-  await expect.poll(() => sends().at(-1)).toEqual({ toEmail: OMAR.email, text: "your pr is older than this app" })
-  await expect(page.getByText("sent", { exact: true })).toBeVisible()
+  await rows.nth(0).click()
+  await expect.poll(() => sends().at(-1)).toEqual({ toEmail: LEA.email, text: "notified you to come to the gym 🏋️" })
+  await expect(hype.getByText("notified Lea to come to the gym")).toBeVisible()
+  await expect(hype.getByRole("button", { name: "done", exact: true })).toBeVisible()
   await evidence.shot(page, "result", "hype-sent")
   expect(sends()).toHaveLength(3)
 
